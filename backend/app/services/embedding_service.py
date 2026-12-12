@@ -6,7 +6,7 @@ import time
 from collections.abc import Callable
 from typing import Any, Literal, Protocol
 
-from app.core.config import is_api_key_configured, settings
+from app.core.config import is_api_key_configured, is_loopback_url, settings
 from fastapi import HTTPException, status
 from openai import APIConnectionError, APIStatusError, OpenAI
 
@@ -60,15 +60,32 @@ class HashingEmbeddingService:
         return HASHING_INDEX_NAME
 
 
-class DashScopeEmbeddingService:
-    """Semantic embeddings through DashScope's OpenAI-compatible endpoint."""
+class OpenAICompatibleEmbeddingService:
+    """Semantic embeddings through any OpenAI-compatible /embeddings endpoint."""
 
-    def __init__(self) -> None:
-        self.model = settings.embedding_model
+    def __init__(
+        self,
+        *,
+        provider_slug: str = "openai_compatible",
+        model: str | None = None,
+        base_url: str | None = None,
+        api_key: str | None = None,
+        batch_size: int | None = None,
+        timeout_seconds: float | None = None,
+    ) -> None:
+        self.provider_slug = (
+            re.sub(r"[^a-z0-9]+", "_", provider_slug.lower()).strip("_") or "custom"
+        )
+        self.model = model or settings.embedding_model
+        self.base_url = base_url or settings.embedding_base_url
+        self.batch_size = batch_size or settings.embedding_batch_size
+        resolved_key = api_key if api_key is not None else settings.embedding_api_key
+        if not is_api_key_configured(resolved_key) and is_loopback_url(self.base_url):
+            resolved_key = "local-no-key"
         self.client = OpenAI(
-            api_key=settings.dashscope_api_key,
-            base_url=settings.qwen_base_url,
-            timeout=settings.llm_timeout_seconds,
+            api_key=resolved_key,
+            base_url=self.base_url,
+            timeout=timeout_seconds or settings.llm_timeout_seconds,
         )
 
     def embed_text(self, text: str) -> list[float]:
@@ -77,19 +94,21 @@ class DashScopeEmbeddingService:
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
         embeddings: list[list[float]] = []
         try:
-            for start in range(0, len(texts), settings.embedding_batch_size):
-                batch = texts[start : start + settings.embedding_batch_size]
+            for start in range(0, len(texts), self.batch_size):
+                batch = texts[start : start + self.batch_size]
                 response = self.client.embeddings.create(model=self.model, input=batch)
                 ordered = sorted(response.data, key=lambda item: item.index)
                 embeddings.extend(item.embedding for item in ordered)
         except APIStatusError as exc:
-            logger.exception("DashScope embedding API returned status %s", exc.status_code)
+            logger.exception(
+                "Embedding API (%s) returned status %s", self.provider_slug, exc.status_code
+            )
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail=f"Embedding API error: {exc.status_code}",
             ) from exc
         except APIConnectionError as exc:
-            logger.exception("Could not connect to DashScope embedding API")
+            logger.exception("Could not connect to embedding API (%s)", self.provider_slug)
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail="Could not connect to the embedding service.",
@@ -99,7 +118,21 @@ class DashScopeEmbeddingService:
     @property
     def index_name(self) -> str:
         model_slug = re.sub(r"[^a-z0-9]+", "_", self.model.lower()).strip("_")
-        return f"dashscope_{model_slug}"
+        return f"{self.provider_slug}_{model_slug}"
+
+
+class DashScopeEmbeddingService(OpenAICompatibleEmbeddingService):
+    """Semantic embeddings through DashScope's OpenAI-compatible endpoint."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            provider_slug="dashscope",
+            model=settings.embedding_model,
+            base_url=settings.embedding_base_url,
+            api_key=settings.embedding_api_key,
+            batch_size=settings.embedding_batch_size,
+            timeout_seconds=settings.llm_timeout_seconds,
+        )
 
 
 class ResilientEmbeddingService:
@@ -218,8 +251,28 @@ def _tokenize(text: str) -> list[str]:
     return words + chinese_chars + chinese_bigrams
 
 
-has_api_key = is_api_key_configured(settings.dashscope_api_key)
-if settings.embedding_provider == "dashscope" and has_api_key:
-    embedding_service = ResilientEmbeddingService(DashScopeEmbeddingService())
-else:
-    embedding_service = ResilientEmbeddingService(HashingEmbeddingService())
+def build_embedding_service(cfg: Any = settings) -> ResilientEmbeddingService:
+    provider = str(getattr(cfg, "embedding_provider", "dashscope")).lower()
+    base_url = str(getattr(cfg, "embedding_base_url", "") or getattr(cfg, "qwen_base_url", ""))
+    api_key = str(getattr(cfg, "embedding_api_key", "") or getattr(cfg, "dashscope_api_key", ""))
+    model = str(getattr(cfg, "embedding_model", "text-embedding-v3"))
+    batch_size = int(getattr(cfg, "embedding_batch_size", 10))
+    timeout_seconds = float(getattr(cfg, "llm_timeout_seconds", 60))
+
+    has_key = is_api_key_configured(api_key)
+    is_local = provider == "openai_compatible" and is_loopback_url(base_url)
+    if provider in {"dashscope", "openai_compatible"} and (has_key or is_local):
+        return ResilientEmbeddingService(
+            OpenAICompatibleEmbeddingService(
+                provider_slug=provider,
+                model=model,
+                base_url=base_url,
+                api_key=api_key,
+                batch_size=batch_size,
+                timeout_seconds=timeout_seconds,
+            )
+        )
+    return ResilientEmbeddingService(HashingEmbeddingService())
+
+
+embedding_service = build_embedding_service()

@@ -1,6 +1,7 @@
 from typing import Any
 
 from app.models.document_chunk import DocumentChunk
+from app.services import rerank_service as rerank_module
 from app.services.lexical_search import search_lexical
 from app.services.vector_store_service import vector_store_service
 from pydantic import BaseModel
@@ -26,6 +27,8 @@ DEFAULT_INJECTION_DOWNWEIGHT = 0.5
 VECTOR_SEMANTICS = "vector_cosine"
 RRF_SEMANTICS = "rrf_fused"
 LEXICAL_SEMANTICS = "lexical_relative"
+RERANK_SEMANTICS = "rerank_score"
+LEXICAL_COVERAGE_CAP = 0.85
 
 # Discount applied to lexical-only result sets before a score_threshold
 # comparison. Without it, a single lexical hit would trivially pass any
@@ -38,8 +41,21 @@ LEXICAL_ONLY_DISCOUNT = 0.5
 
 def threshold_score(hits: list[dict[str, Any]], score_semantics: str) -> float:
     """Best hit score on the normalized [0, 1] scale used for score_threshold."""
+    if not hits:
+        return 0.0
+    if score_semantics == RERANK_SEMANTICS:
+        return max(float(hit["score"]) for hit in hits)
+    if score_semantics == RRF_SEMANTICS:
+        if any("calibrated_score" in hit for hit in hits):
+            return max(float(hit.get("calibrated_score", hit["score"])) for hit in hits)
+        return max(float(hit["score"]) for hit in hits)
     best = max((float(hit["score"]) for hit in hits), default=0.0)
     if score_semantics == LEXICAL_SEMANTICS:
+        if any("calibrated_score" in hit for hit in hits):
+            return max(
+                float(hit.get("calibrated_score", float(hit["score"]) * LEXICAL_ONLY_DISCOUNT))
+                for hit in hits
+            )
         return best * LEXICAL_ONLY_DISCOUNT
     return best
 
@@ -113,14 +129,29 @@ def apply_injection_policy(
         kept = [hit for hit in hits if int(hit["chunk_id"]) not in flagged]
         return kept, len(hits) - len(kept)
 
-    adjusted = [
-        {**hit, "score": float(hit["score"]) * downweight}
-        if int(hit["chunk_id"]) in flagged
-        else hit
-        for hit in hits
-    ]
+    adjusted: list[dict[str, Any]] = []
+    for hit in hits:
+        if int(hit["chunk_id"]) in flagged:
+            scaled = {**hit, "score": float(hit["score"]) * downweight}
+            if "calibrated_score" in hit:
+                scaled["calibrated_score"] = float(hit["calibrated_score"]) * downweight
+            adjusted.append(scaled)
+        else:
+            adjusted.append(hit)
     adjusted.sort(key=lambda hit: float(hit["score"]), reverse=True)
     return adjusted, sum(1 for hit in hits if int(hit["chunk_id"]) in flagged)
+
+
+def _calibrate_lexical_hits(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    calibrated: list[dict[str, Any]] = []
+    for hit in hits:
+        if "lexical_coverage" not in hit:
+            calibrated.append(hit)
+            continue
+        score = float(hit["score"]) * LEXICAL_ONLY_DISCOUNT
+        coverage_cap = float(hit["lexical_coverage"]) * LEXICAL_COVERAGE_CAP
+        calibrated.append({**hit, "calibrated_score": min(score, coverage_cap)})
+    return calibrated
 
 
 def search_hybrid(
@@ -131,6 +162,7 @@ def search_hybrid(
     channels: str = "hybrid",
     injection_mode: str = DEFAULT_INJECTION_MODE,
     injection_downweight: float = DEFAULT_INJECTION_DOWNWEIGHT,
+    rerank: bool = False,
 ) -> HybridResult:
     mode = normalize_channels(channels)
     policy = normalize_injection_mode(injection_mode)
@@ -165,31 +197,68 @@ def search_hybrid(
         else _empty_channel("no_db" if (want_lexical and db is None) else True)
     )
 
+    both_channels = mode == "hybrid" and bool(vector_hits) and bool(lexical_hits)
     if mode == "vector" or (mode == "hybrid" and not lexical_hits):
-        trace["score_semantics"] = VECTOR_SEMANTICS
-        hits, flagged = apply_injection_policy(db, vector_hits, policy, injection_downweight)
-        trace["injection"]["flagged"] = flagged
-        return HybridResult(hits=hits[:top_k], trace=trace)
-    if mode == "lexical" or (mode == "hybrid" and not vector_hits):
-        trace["score_semantics"] = LEXICAL_SEMANTICS
-        hits, flagged = apply_injection_policy(db, lexical_hits, policy, injection_downweight)
-        trace["injection"]["flagged"] = flagged
-        return HybridResult(hits=hits[:top_k], trace=trace)
+        score_semantics = VECTOR_SEMANTICS
+        candidates = list(vector_hits)
+    elif mode == "lexical" or (mode == "hybrid" and not vector_hits):
+        score_semantics = LEXICAL_SEMANTICS
+        candidates = _calibrate_lexical_hits(lexical_hits)
+    else:
+        by_id: dict[int, dict[str, Any]] = {}
+        vector_scores: dict[int, float] = {}
+        lexical_coverages: dict[int, float] = {}
+        for hit in vector_hits:
+            cid = int(hit["chunk_id"])
+            by_id[cid] = hit
+            vector_scores[cid] = float(hit["score"])
+        for hit in lexical_hits:
+            cid = int(hit["chunk_id"])
+            by_id[cid] = hit
+            if "lexical_coverage" in hit:
+                lexical_coverages[cid] = float(hit["lexical_coverage"])
+        rankings = [
+            [int(hit["chunk_id"]) for hit in vector_hits],
+            [int(hit["chunk_id"]) for hit in lexical_hits],
+        ]
+        fused = fuse_rrf(rankings)
+        ordered = sorted(fused, key=lambda chunk_id: fused[chunk_id], reverse=True)
+        divisor = 2.0 * (1.0 / (RRF_K + 1))
+        score_semantics = RRF_SEMANTICS
+        candidates = []
+        for chunk_id in ordered:
+            rrf_score = fused[chunk_id] / divisor
+            vec_s = vector_scores.get(chunk_id, 0.0)
+            if lexical_coverages:
+                lex_s = lexical_coverages.get(chunk_id, 0.0) * LEXICAL_COVERAGE_CAP
+                evidence = max(vec_s, lex_s)
+            else:
+                evidence = vec_s if chunk_id in vector_scores else rrf_score * LEXICAL_ONLY_DISCOUNT
+            calibrated = min(rrf_score, evidence)
+            candidates.append(
+                {**by_id[chunk_id], "score": rrf_score, "calibrated_score": calibrated}
+            )
+        trace["calibrated_best"] = max(
+            (float(hit["calibrated_score"]) for hit in candidates),
+            default=0.0,
+        )
 
-    by_id: dict[int, dict[str, Any]] = {}
-    for hit in vector_hits:
-        by_id[int(hit["chunk_id"])] = hit
-    for hit in lexical_hits:
-        by_id[int(hit["chunk_id"])] = hit
-    rankings = [
-        [int(hit["chunk_id"]) for hit in vector_hits],
-        [int(hit["chunk_id"]) for hit in lexical_hits],
-    ]
-    fused = fuse_rrf(rankings)
-    ordered = sorted(fused, key=lambda chunk_id: fused[chunk_id], reverse=True)
-    divisor = 2.0 * (1.0 / (RRF_K + 1))
-    trace["score_semantics"] = RRF_SEMANTICS
-    fused_hits = [{**by_id[chunk_id], "score": fused[chunk_id] / divisor} for chunk_id in ordered]
-    hits, flagged = apply_injection_policy(db, fused_hits, policy, injection_downweight)
+    rerank_res = rerank_module.rerank_service.rerank(query, candidates, enabled=rerank)
+    trace["rerank"] = {
+        "enabled": rerank,
+        "applied": rerank_res.applied,
+        "outcome": rerank_res.outcome,
+        "provider": rerank_res.provider,
+        "model": rerank_res.model,
+        "candidates": rerank_res.candidates,
+        **({"error": rerank_res.error} if rerank_res.error else {}),
+    }
+    if rerank_res.applied:
+        candidates = rerank_res.hits
+        score_semantics = RERANK_SEMANTICS
+        trace["fused_by"] = f"{trace['fused_by']}+rerank" if both_channels else "rerank"
+
+    trace["score_semantics"] = score_semantics
+    hits, flagged = apply_injection_policy(db, candidates, policy, injection_downweight)
     trace["injection"]["flagged"] = flagged
     return HybridResult(hits=hits[:top_k], trace=trace)
