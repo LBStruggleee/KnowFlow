@@ -13,6 +13,8 @@ class SystemSettingsRead(BaseModel):
     retrieval_channels: Literal["vector", "lexical", "hybrid"]
     injection_filter_mode: Literal["off", "downweight", "exclude"]
     injection_downweight: float
+    rerank_enabled: bool
+    context_expand_enabled: bool
 
 
 class SystemSettingsUpdate(BaseModel):
@@ -32,6 +34,8 @@ class SystemSettingsUpdate(BaseModel):
     # coerced to "downweight" instead of failing the whole settings form.
     injection_filter_mode: str | None = Field(default=None)
     injection_downweight: float | None = Field(default=None, ge=0, le=1)
+    rerank_enabled: bool | None = None
+    context_expand_enabled: bool | None = None
 
 
 class VectorIndexCollectionRead(BaseModel):
@@ -65,6 +69,12 @@ class ProviderStatusRead(BaseModel):
     vector_collection: str
     vector_index: VectorIndexStatusRead
     privacy_mode: Literal["local", "hybrid", "cloud"]
+    rerank_provider: str = "none"
+    rerank_model: str = "none"
+    rerank_available: bool = False
+    rerank_degraded: bool = False
+    rerank_notice: str = ""
+    rerank_is_local: bool = False
 
 
 class DataClearRead(BaseModel):

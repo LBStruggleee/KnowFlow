@@ -20,6 +20,8 @@ DEFAULT_SETTINGS: dict[str, tuple[str, str]] = {
     "retrieval_channels": ("hybrid", "检索通道：vector、lexical 或 hybrid"),
     "injection_filter_mode": ("downweight", "摄入侧注入筛查处置：off、downweight 或 exclude"),
     "injection_downweight": ("0.5", "命中注入标记块的降权系数，0 到 1"),
+    "rerank_enabled": ("true", "是否启用 Rerank 精排（本地隐私模式仅放行回环地址）"),
+    "context_expand_enabled": ("true", "是否对较短命中片段扩展同章节前后邻块上下文"),
 }
 
 
@@ -65,6 +67,8 @@ def update_settings(db: Session, payload: dict[str, object]) -> dict[str, str]:
             value = normalize_retrieval_channels(value)
         if key == "injection_filter_mode":
             value = normalize_injection_filter_mode(value)
+        if key in {"rerank_enabled", "context_expand_enabled"} and isinstance(value, bool):
+            value = "true" if value else "false"
         setting = db.get(SystemSetting, key)
         if setting is None:
             setting = SystemSetting(
@@ -97,6 +101,8 @@ class TypedSettings(TypedDict):
     retrieval_channels: RetrievalChannel
     injection_filter_mode: InjectionFilterMode
     injection_downweight: float
+    rerank_enabled: bool
+    context_expand_enabled: bool
 
 
 def typed_settings(db: Session) -> TypedSettings:
@@ -122,7 +128,28 @@ def typed_settings(db: Session) -> TypedSettings:
         "injection_downweight": _coerce_ratio(
             values["injection_downweight"], "injection_downweight"
         ),
+        "rerank_enabled": _coerce_bool(values["rerank_enabled"], "rerank_enabled"),
+        "context_expand_enabled": _coerce_bool(
+            values["context_expand_enabled"], "context_expand_enabled"
+        ),
     }
+
+
+def _coerce_bool(raw: str, key: str) -> bool:
+    """Convert a stored boolean setting, falling back to its default when corrupted."""
+    normalized = str(raw).strip().lower()
+    if normalized in {"true", "1", "yes", "on"}:
+        return True
+    if normalized in {"false", "0", "no", "off"}:
+        return False
+    default = DEFAULT_SETTINGS[key][0]
+    logger.warning(
+        "Stored setting %s=%r is invalid; falling back to default %r",
+        key,
+        raw,
+        default,
+    )
+    return default == "true"
 
 
 def _coerce_setting[T](raw: str, key: str, converter: Callable[[str], T]) -> T:

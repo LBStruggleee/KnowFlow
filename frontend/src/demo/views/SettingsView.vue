@@ -19,6 +19,7 @@ import {
   updateSystemSettings,
 } from '../../api/client'
 import { getApiErrorMessage } from '../productState'
+import { getThresholdHint } from '../sourceFormat'
 
 const props = defineProps({
   initialSettings: { type: Object, default: null },
@@ -33,6 +34,8 @@ const threshold = ref(0.62)
 const qwenModel = ref('qwen-plus')
 const temperature = ref(0.2)
 const retrievalChannels = ref('hybrid')
+const rerankEnabled = ref(true)
+const contextExpandEnabled = ref(true)
 const currentProviders = ref(props.providerStatus)
 const saving = ref(false)
 const saved = ref(false)
@@ -55,6 +58,17 @@ const embeddingNotice = computed(
   () => currentProviders.value?.embedding_notice
     || '当前向量通道使用本地哈希词袋（非语义检索），召回质量与评测结论都会受影响。',
 )
+const rerankDegraded = computed(() => Boolean(currentProviders.value?.rerank_degraded))
+const rerankNotice = computed(
+  () => currentProviders.value?.rerank_notice
+    || 'Rerank 服务近期调用失败，已自动降级并保持融合排序。',
+)
+const thresholdHint = computed(() => getThresholdHint({
+  channels: retrievalChannels.value,
+  rerankEnabled: rerankEnabled.value,
+  rerankAvailable: Boolean(currentProviders.value?.rerank_available),
+  embeddingDegraded: embeddingDegraded.value,
+}))
 const vectorIndex = computed(() => currentProviders.value?.vector_index || null)
 const indexStale = computed(() => Boolean(vectorIndex.value?.index_stale))
 const indexStaleNotice = computed(() => {
@@ -90,6 +104,20 @@ const providers = computed(() => [
     status: indexStale.value ? '待重建' : '可用',
     healthy: !indexStale.value,
   },
+  {
+    id: 'rerank',
+    name: currentProviders.value?.rerank_model && currentProviders.value.rerank_model !== 'none'
+      ? currentProviders.value.rerank_model
+      : 'gte-rerank-v2',
+    role: '结果精排',
+    location: currentProviders.value?.rerank_available
+      ? (currentProviders.value?.rerank_is_local ? '本机' : '云端')
+      : '本地回退',
+    status: currentProviders.value?.rerank_available
+      ? '可用'
+      : (rerankDegraded.value ? '已降级' : '未配置'),
+    healthy: Boolean(currentProviders.value?.rerank_available),
+  },
 ])
 
 watch(
@@ -102,6 +130,8 @@ watch(
     qwenModel.value = value.qwen_model
     temperature.value = value.temperature
     retrievalChannels.value = value.retrieval_channels || 'hybrid'
+    rerankEnabled.value = value.rerank_enabled ?? true
+    contextExpandEnabled.value = value.context_expand_enabled ?? true
   },
   { immediate: true },
 )
@@ -118,6 +148,8 @@ async function saveSettings() {
       qwen_model: qwenModel.value,
       temperature: temperature.value,
       retrieval_channels: retrievalChannels.value,
+      rerank_enabled: rerankEnabled.value,
+      context_expand_enabled: contextExpandEnabled.value,
       glass_variant: props.glassVariant,
     })
     emit('saved', data)
@@ -285,6 +317,11 @@ async function clearData() {
             class="setting-note"
           >
             <el-icon><Refresh /></el-icon><p><strong>向量索引待重建</strong>{{ indexStaleNotice }}</p>
+          </div><div
+            v-if="rerankDegraded"
+            class="setting-note"
+          >
+            <el-icon><DataLine /></el-icon><p><strong>精排服务已降级</strong>{{ rerankNotice }}</p>
           </div>
         </section>
 
@@ -312,7 +349,7 @@ async function clearData() {
               @change="saved = false"
             /><output>{{ topK }}</output>
           </div><div class="slider-setting">
-            <label><strong>拒答阈值</strong><span>低于阈值时明确说明资料依据不足</span></label><el-slider
+            <label><strong>拒答阈值</strong><span>低于阈值时明确说明资料依据不足；{{ thresholdHint }}</span></label><el-slider
               v-model="threshold"
               :min="0"
               :max="1"
@@ -329,6 +366,26 @@ async function clearData() {
               :show-tooltip="false"
               @change="saved = false"
             /><output>{{ temperature.toFixed(2) }}</output>
+          </div><div class="toggle-setting">
+            <label><strong>Rerank 精排</strong><span>开启后调用已配置的精排模型重排候选；本地隐私模式仅放行本机服务</span></label><button
+              type="button"
+              role="switch"
+              :aria-checked="rerankEnabled"
+              :class="['switch-pill', { active: rerankEnabled }]"
+              @click="rerankEnabled = !rerankEnabled; saved = false"
+            >
+              {{ rerankEnabled ? '已启用' : '已关闭' }}
+            </button>
+          </div><div class="toggle-setting">
+            <label><strong>同章节邻块扩展</strong><span>命中片段较短时自动补齐同章节前后相邻段落（自动跳过疑似注入块）</span></label><button
+              type="button"
+              role="switch"
+              :aria-checked="contextExpandEnabled"
+              :class="['switch-pill', { active: contextExpandEnabled }]"
+              @click="contextExpandEnabled = !contextExpandEnabled; saved = false"
+            >
+              {{ contextExpandEnabled ? '已启用' : '已关闭' }}
+            </button>
           </div>
         </section>
 

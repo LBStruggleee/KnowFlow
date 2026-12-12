@@ -59,6 +59,8 @@ def chat(
             channels=config["retrieval_channels"],
             injection_mode=config["injection_filter_mode"],
             injection_downweight=config["injection_downweight"],
+            rerank_enabled=config["rerank_enabled"],
+            context_expand_enabled=config["context_expand_enabled"],
         )
     except HTTPException:
         raise

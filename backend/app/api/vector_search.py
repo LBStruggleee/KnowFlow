@@ -13,6 +13,7 @@ from app.schemas.vector_search import (
     VectorSearchResponse,
     VectorSearchResult,
 )
+from app.services import rerank_service as rerank_module
 from app.services.hybrid_search import search_hybrid
 from app.services.settings_service import typed_settings
 from fastapi import APIRouter, Depends
@@ -38,6 +39,8 @@ def search_knowledge_base(
         channels=config["retrieval_channels"],
         injection_mode=config["injection_filter_mode"],
         injection_downweight=config["injection_downweight"],
+        rerank=config["rerank_enabled"]
+        and rerank_module.rerank_service.allow_for_privacy_mode(config["privacy_mode"]),
     )
     return VectorSearchResponse(
         query=payload.query,

@@ -25,11 +25,8 @@ from app.schemas.admin import (
 )
 from app.services.embedding_service import EmbeddingMode, embedding_status
 from app.services.llm_service import llm_service
+from app.services.rerank_service import rerank_status
 from app.services.settings_service import (
-    GlassVariant,
-    InjectionFilterMode,
-    PrivacyMode,
-    RetrievalChannel,
     typed_settings,
     update_settings,
 )
@@ -58,26 +55,15 @@ def patch_system_settings(
     payload: SystemSettingsUpdate,
     db: Session = Depends(get_db),
 ) -> SystemSettingsRead:
-    values = update_settings(db, payload.model_dump(exclude_unset=True))
-    # update_settings seeds every key with a valid default and normalizes the
-    # enum-like settings, so the literal narrowing below cannot fail.
-    return SystemSettingsRead(
-        top_k=int(values["top_k"]),
-        score_threshold=float(values["score_threshold"]),
-        qwen_model=values["qwen_model"],
-        temperature=float(values["temperature"]),
-        privacy_mode=cast(PrivacyMode, values["privacy_mode"]),
-        glass_variant=cast(GlassVariant, values["glass_variant"]),
-        retrieval_channels=cast(RetrievalChannel, values["retrieval_channels"]),
-        injection_filter_mode=cast(InjectionFilterMode, values["injection_filter_mode"]),
-        injection_downweight=float(values["injection_downweight"]),
-    )
+    update_settings(db, payload.model_dump(exclude_unset=True))
+    return SystemSettingsRead(**typed_settings(db))
 
 
 @router.get("/providers", response_model=ProviderStatusRead)
 def get_provider_status(db: Session = Depends(get_db)) -> ProviderStatusRead:
     config = typed_settings(db)
     embedding = embedding_status()
+    rerank = rerank_status()
     return ProviderStatusRead(
         llm_provider=str(config["qwen_model"]),
         llm_available=llm_service.available,
@@ -88,6 +74,12 @@ def get_provider_status(db: Session = Depends(get_db)) -> ProviderStatusRead:
         vector_collection=vector_store_service.collection_name,
         vector_index=VectorIndexStatusRead(**vector_store_service.index_status()),
         privacy_mode=config["privacy_mode"],
+        rerank_provider=str(rerank["rerank_provider"]),
+        rerank_model=str(rerank["rerank_model"]),
+        rerank_available=bool(rerank["rerank_available"]),
+        rerank_degraded=bool(rerank["rerank_degraded"]),
+        rerank_notice=str(rerank["rerank_notice"]),
+        rerank_is_local=bool(rerank["rerank_is_local"]),
     )
 
 
