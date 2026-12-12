@@ -1,7 +1,7 @@
 import logging
 from typing import Any
 
-from app.core.config import is_api_key_configured, settings
+from app.core.config import is_api_key_configured, is_loopback_url, settings
 from fastapi import HTTPException, status
 from openai import APIConnectionError, APIStatusError, OpenAI
 from openai.types.chat import (
@@ -26,8 +26,14 @@ class QwenLLMService:
             )
 
     @property
+    def is_local_endpoint(self) -> bool:
+        return is_loopback_url(self.base_url)
+
+    @property
     def available(self) -> bool:
-        return self.client is not None and is_api_key_configured(self.api_key)
+        return self.client is not None and (
+            is_api_key_configured(self.api_key) or self.is_local_endpoint
+        )
 
     def chat(
         self,
