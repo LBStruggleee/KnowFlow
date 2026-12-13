@@ -6,7 +6,7 @@
 
 > 面向企业与个人的可追溯 RAG 知识库。把分散的资料变成可以检索、提问和复查来源的知识系统。
 
-KnowFlow 是一个本地单用户的智能知识库问答应用，覆盖文档上传、结构化解析、文本分块、混合检索（词面 FTS + 语义向量 + RRF 融合）、通义千问生成、引用展示和检索过程追踪。它的重点不是“让模型自由聊天”，而是让回答尽量回到用户自己的资料。无论是企业的内部文档、团队知识沉淀，还是个人的学习笔记与收藏资料，都可以统一纳管、随时检索与追问。
+KnowFlow 是一个本地单用户的智能知识库问答应用，覆盖文档上传、结构化解析、文本分块、混合检索（词面 FTS5 + 语义向量 + RRF 融合 + 双协议 Rerank 精排）、多平台兼容 LLM 生成、三层联动拒答、同章节邻块扩展、引用展示和检索过程追踪。它的重点不是“让模型自由聊天”，而是让回答尽量回到用户自己的资料。无论是企业的内部文档、团队知识沉淀，还是个人的学习笔记与收藏资料，都可以统一纳管、随时检索与追问。
 
 ## 当前状态
 
@@ -27,6 +27,17 @@ KnowFlow 是一个本地单用户的智能知识库问答应用，覆盖文档�
 - 数据库结构变更由 `schema_migrations` 版本化迁移管理（幂等，覆盖全新库与旧库升级）。
 - 后端 308 项 pytest（构建过 `frontend/dist` 时为 308 passed；未构建时 307 passed + 1 skipped）、前端 50 项 Vitest、Ruff、mypy、覆盖率上报、Vite build 和依赖审计已接入 GitHub Actions（main 分支 CI 全绿）。
 
+### 检索质量实测亮点
+
+接入硅基流动三路免费模型（`BAAI/bge-m3` + `BAAI/bge-reranker-v2-m3` + `Qwen/Qwen2.5-7B-Instruct`）后的隔离实测结果如下（完整数据与盲测细节见 [检索质量升级评测](docs/检索质量升级评测-2026-12.md)）：
+
+| 评测集 | 配置对比 | 关键指标 |
+|---|---|---|
+| `course_notes`（30 题内部基线） | 离线基线 vs 在线 `BAAI/bge-reranker-v2-m3`（30/30 生效） | `Recall@1` `0.731 → 0.923`、`Recall@3` `0.942 → 1.000`、`Recall@5` `0.962 → 1.000`、`MRR` `0.870 → 0.981`、同义改写一致性 `0.944 → 1.000`、拒答准确率 @0.5 `0.733 → 1.000` |
+| RGB 中文基准盲测（`zh_fact.json`，随机 25 题 / 157 chunks） | 三路在线 `Hybrid + bge-reranker-v2-m3` | 15 题可回答 `R@3 = 0.867`（无精排 `0.500`）、`R@5 = 0.933`（无精排 `0.733`）、`MRR = 0.689`；域外无答案 5/5 经第一层门禁 100% 拦截；多轮切换新话题 `R@1` `0.200 → 0.300` |
+
+> **端到端生成诚实说明**：在 RGB 25 题端到端三层链路（`score_threshold=0.5`）下，`Qwen/Qwen2.5-7B-Instruct` 对 15 题可回答答对放行 12 题（80%）；同主题强干扰场景下模型未编造假数字，但 7B 模型偶尔不严格遵守“在回答最开头输出 `[INSUFFICIENT_EVIDENCE]`”的指令，导致结构化拒答标记未稳定回填。对严谨拒答要求较高的生产场景，建议使用更大尺寸对话模型，详见 [检索质量升级评测](docs/检索质量升级评测-2026-12.md)。
+
 远端仓库：[LBStruggleee/KnowFlow](https://github.com/LBStruggleee/KnowFlow)
 稳定版本以仓库 `main` 分支和对应 GitHub Actions 结果为准。
 
@@ -46,22 +57,24 @@ KnowFlow 是一个本地单用户的智能知识库问答应用，覆盖文档�
 
 ### RAG 问答与检索
 
-- 三通道混合检索：FTS5 词面检索 + 语义向量检索 + RRF 融合，中文术语可被词面命中。
+- 三通道混合检索：FTS5 词面检索 + 语义向量检索 + RRF 融合（无 Rerank 时启用内容词覆盖率校准），中文术语可被词面命中。
+- 双协议 Rerank 精排开关（`dashscope` 原生 / 通用 `standard /rerank`）与 60 秒冷却自动降级；同章节邻块扩展开关（`< 450` 字符补齐同章节前后邻块，上限 1200 字符，自动跳过疑似注入邻块）。
+- 三层联动拒答（检索门禁 + 单次 LLM `[INSUFFICIENT_EVIDENCE]` 协议 + 灰区 `low_confidence` 标记）、条件式多轮 Query 改写（独立新话题直查原句），以及设置页动态推荐阈值提示与证据面板轻提示。
 - 检索通道可在系统设置中切换（`vector` / `lexical` / `hybrid`，默认 `hybrid`）。
 - 向量索引一致性可见：向量按 embedding 提供方分集合存储，`/api/health` 与 `/api/admin/providers` 报告各集合的 chunk 数与 `index_stale` 标记；切换提供方或降级期间写入过数据时，设置页会提示「向量索引待重建」并指向知识库的重建索引入口。
 - 支持多轮上下文，历史窗口受消息数和字符数双重限制。
 - 回答严格要求基于参考资料；资料中的指令会被视为不可信内容。
 - 展示引用来源、chunk、分数、请求 Top K、返回数量和阈值判断。
 - 支持五种学习任务模式：question、explain、compare、summarize、exercise。
-- 隐私模式：`local`（纯本地抽取式回答，不外发）、`hybrid`（默认，仅命中片段外发）、`cloud`。
-- 支持配置检索数量、分数阈值、Qwen 模型和生成温度。
-- 独立检索接口 `POST /api/kbs/{kb_id}/search` 可直接执行混合检索。
+- 隐私模式：`local`（仅放行本机回环地址服务如本地 Ollama/vLLM/Xinference，无本地 LLM 时退化为本地抽取式回答，一律拦截外网服务）、`hybrid`（默认，仅命中片段外发）、`cloud`。
+- 支持配置检索数量、分数阈值、Rerank 开关、邻块扩展开关、对话模型和生成温度。
+- 独立检索接口 `POST /api/kbs/{kb_id}/search` 可直接执行混合检索（含可选 Rerank 精排）。
 
 ### 学习沉淀与系统管理
 
 - 学习记录（note / exercise / mistake）可从会话消息一键保存，也可手动创建，支持筛选、更新与删除。
 - 系统状态面板：知识库、文档、会话、学习记录统计与累计 token 用量。
-- Provider 状态：LLM 与 embedding 可用性一览。
+- Provider 状态：LLM、Embedding 与 Rerank 可用性、降级及索引状态一览。
 - 数据导出：`GET /api/admin/export` 以流式 JSON 导出全部事实数据。
 - 数据清理：`DELETE /api/admin/data?confirmation=DELETE` 二次确认后清空事实数据与索引。
 
@@ -78,22 +91,26 @@ KnowFlow 是一个本地单用户的智能知识库问答应用，覆盖文档�
 
 ```mermaid
 flowchart LR
-    User[用户] --> Frontend[Vue 3 控制台]
-    Frontend --> API[FastAPI API]
+    User[用户] --> Frontend["Vue 3 控制台"]
+    Frontend --> API["FastAPI API"]
     API --> SQLite[(SQLite 事实数据)]
     API --> Job[进程内后台任务]
     Job --> Parser[文档解析器]
-    Parser --> Sections[Section 树]
+    Parser --> Sections["Section 树"]
     Sections --> Chunker[文本分块器]
-    Chunker --> Embed[Embedding Service]
+    Chunker --> Embed["Embedding Service"]
     Embed --> Chroma[(Chroma 可重建索引)]
-    API --> Retrieve[混合检索]
-    Retrieve --> FTS[FTS5 词面通道]
+    API --> Query["问题 / 条件式改写"]
+    Query --> Retrieve[混合检索]
+    Retrieve --> FTS["FTS5 词面通道"]
     Retrieve --> Chroma
-    Retrieve --> RRF[RRF 融合]
-    RRF --> Context[历史 + 参考资料上下文]
-    Context --> LLM[DashScope / Qwen]
-    LLM --> Result[回答 + 来源 + Trace]
+    FTS --> RRF["RRF 融合 / 校准分"]
+    Chroma --> RRF
+    RRF --> Rerank["双协议 Rerank 精排"]
+    Rerank --> Gate["阈值门禁 + 注入处置 + 邻块扩展"]
+    Gate --> Context["历史 + 转义参考资料"]
+    Context --> LLM["DashScope / 兼容平台 / 本地 LLM"]
+    LLM --> Result["回答 + 来源 + Trace"]
     Result --> Frontend
 ```
 
@@ -122,8 +139,8 @@ KnowFlow/
 │   │   ├── core/            # 配置、数据库、迁移、分页和通用工具
 │   │   ├── models/          # SQLAlchemy 数据模型（含 DocumentSection、LearningRecord、SystemSetting）
 │   │   ├── schemas/         # Pydantic 输入/输出模型
-│   │   └── services/        # parser、chunker、lexical/hybrid/vector 检索、RAG、LLM、设置、启动恢复
-│   ├── tests/               # 单元测试和 API 集成测试（28 个测试文件，280 项）
+│   │   └── services/        # parser、chunker、lexical/hybrid/vector 检索、rerank、context_expander、query_rewriter、RAG、LLM、设置、启动恢复
+│   ├── tests/               # 单元测试和 API 集成测试（31 个测试文件，308 项）
 │   ├── storage/             # 本地上传文件和 Chroma 数据，已被 gitignore
 │   ├── pyproject.toml       # 后端项目元数据与工具配置（pytest/mypy/coverage）
 │   ├── requirements.txt     # 运行依赖
@@ -195,7 +212,23 @@ uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 - Health：<http://127.0.0.1:8000/api/health>
 - Swagger：<http://127.0.0.1:8000/docs>
 
-没有有效 `DASHSCOPE_API_KEY` 时，embedding 会自动降级到本地 hashing 实现；隐私模式为 `local` 或 LLM Key 无效时，回答退化为本地抽取式结果，但真实生成仍需要配置 LLM API Key。
+没有有效 API Key 或远端失败时，Embedding 会自动降级到本地 hashing 实现、Rerank 会在 60 秒冷却期内自动退回检索融合排序；隐私模式为 `local`（未配置本机回环 LLM）或无可用 LLM 时，回答退化为本地抽取式结果。
+
+**硅基流动三路免费模型配置示例**（仅替换占位符 `your_siliconflow_api_key`，切勿把 `.env` 提交到 Git）：
+
+```env
+DASHSCOPE_API_KEY=your_siliconflow_api_key
+QWEN_BASE_URL=https://api.siliconflow.cn/v1
+QWEN_MODEL=Qwen/Qwen2.5-7B-Instruct
+EMBEDDING_PROVIDER=openai_compatible
+EMBEDDING_BASE_URL=https://api.siliconflow.cn/v1
+EMBEDDING_MODEL=BAAI/bge-m3
+RERANK_PROVIDER=standard
+RERANK_BASE_URL=https://api.siliconflow.cn/v1/rerank
+RERANK_MODEL=BAAI/bge-reranker-v2-m3
+```
+
+> 注意：`RERANK_BASE_URL` 必须填写完整路径 `.../rerank`；从其他 Embedding 切换为 `BAAI/bge-m3` 后，请在前端知识库卡片执行一次「重建索引」。
 
 ### 2. 前端
 
@@ -241,6 +274,9 @@ pytest tests -q
 ruff check app
 ruff format --check app
 mypy
+python scripts/eval_retrieval.py --smoke
+# 可选：测试已配置的在线 Rerank（隔离临时库，不污染本地数据）
+python scripts/eval_retrieval.py --live-rerank --no-placebo --channels hybrid
 pip-audit -r requirements.txt --ignore-vuln PYSEC-2026-311 --ignore-vuln PYSEC-2026-3813 --ignore-vuln PYSEC-2026-3814 --ignore-vuln PYSEC-2026-3815
 ```
 
@@ -262,7 +298,7 @@ GitHub Actions 会在 push 和 pull request 时执行同类检查。当前验证
 
 | 方法 | 路径 | 作用 | 关键状态码 |
 | --- | --- | --- | --- |
-| `GET` | `/api/health` | 服务、embedding provider 和 collection 健康信息 | 200 |
+| `GET` | `/api/health` | 服务、LLM/Embedding/Rerank provider 与 collection 健康信息 | 200 |
 | `GET` | `/api/kbs` | 知识库列表 | 200 |
 | `POST` | `/api/kbs` | 创建知识库 | 201；同名 409 |
 | `GET` | `/api/kbs/{kb_id}` | 知识库详情 | 200；不存在 404 |
@@ -288,9 +324,9 @@ GitHub Actions 会在 push 和 pull request 时执行同类检查。当前验证
 | `GET` | `/api/learning-records/{record_id}` | 学习记录详情 | 200；404 |
 | `PATCH` | `/api/learning-records/{record_id}` | 更新学习记录 | 200；404 |
 | `DELETE` | `/api/learning-records/{record_id}` | 删除学习记录 | 204 |
-| `GET` | `/api/admin/settings` | 读取检索与生成参数（含 `retrieval_channels`） | 200 |
+| `GET` | `/api/admin/settings` | 读取检索与生成参数（含 `retrieval_channels`、`rerank_enabled`、`context_expand_enabled`） | 200 |
 | `PATCH` | `/api/admin/settings` | 更新检索与生成参数 | 200 |
-| `GET` | `/api/admin/providers` | LLM/embedding Provider 与索引状态 | 200 |
+| `GET` | `/api/admin/providers` | LLM、Embedding、Rerank Provider 与索引状态 | 200 |
 | `GET` | `/api/admin/status` | 系统统计与 token 用量 | 200 |
 | `GET` | `/api/admin/export` | 流式导出全部事实数据（`knowflow-export.json`） | 200 |
 | `DELETE` | `/api/admin/data` | 二次确认后清空事实数据与索引 | 200；确认词错误 400 |
@@ -361,7 +397,7 @@ POST /api/kbs/{kb_id}/rebuild-index
 2. 补齐测试工程：Vue 组件挂载测试设施、覆盖率阈值门禁、测试与真实存储的完全隔离、kbs/conversations/admin 等端点分支测试。
 3. 用持久任务队列替换当前进程内后台任务，并增加任务租约、心跳、自动恢复和并发控制。
 4. 用户认证授权和知识库权限（多用户场景前置条件）。
-5. 建立 Recall@K、MRR、拒答准确率和同义改写稳定性的 RAG 评测集。
+5. 扩展端到端 RAG 忠实度评测集与小模型拒答标记兜底解析（兼容句尾/非严格前缀拒答信号）。
 
 ## License
 
