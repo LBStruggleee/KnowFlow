@@ -62,6 +62,11 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         action="store_true",
         help="simulate the pre-structure parser: PDF text with no heading tree",
     )
+    parser.add_argument(
+        "--live-rerank",
+        action="store_true",
+        help="enable live rerank using environment config (isolated temp storage)",
+    )
     parser.add_argument("--smoke", action="store_true", help="tiny case subset, no placebo")
     parser.add_argument("--output", help="write the Markdown report to this path")
     parser.add_argument("--json", dest="json_path", help="write raw metrics JSON to this path")
@@ -84,7 +89,7 @@ def main(argv: list[str] | None = None) -> int:
         Path(args.workspace) if args.workspace else Path(tempfile.mkdtemp(prefix="kf-eval-"))
     )
     workspace.mkdir(parents=True, exist_ok=True)
-    _bootstrap_env(workspace)
+    _bootstrap_env(workspace, live_rerank=args.live_rerank)
     if str(BACKEND_DIR) not in sys.path:
         sys.path.insert(0, str(BACKEND_DIR))
 
@@ -103,8 +108,15 @@ def main(argv: list[str] | None = None) -> int:
     # the shuffled titles would silently change the ground truth and make the
     # placebo delta meaningless.
     relevance = _resolve_all_relevant(kb_id, cases)
+    rerank_stats: dict[str, dict[str, int]] = {}
     real_outcomes, variant_hits = _run_channels(
-        kb_id, cases, args.channels, k=args.k, relevance=relevance
+        kb_id,
+        cases,
+        args.channels,
+        k=args.k,
+        relevance=relevance,
+        rerank=args.live_rerank,
+        rerank_stats=rerank_stats,
     )
 
     placebo_outcomes: dict[str, dict[str, CaseOutcome]] = {}
@@ -112,7 +124,12 @@ def main(argv: list[str] | None = None) -> int:
         _apply_placebo()
         for channel in args.channels:
             placebo_outcomes[channel] = _run_single_channel(
-                kb_id, cases, channel, k=args.k, relevance=relevance
+                kb_id,
+                cases,
+                channel,
+                k=args.k,
+                relevance=relevance,
+                rerank=args.live_rerank,
             )
 
     k_values = [k for k in K_VALUES if k <= args.k]
@@ -129,6 +146,7 @@ def main(argv: list[str] | None = None) -> int:
         "channels": {
             channel: _aggregate(outcomes, k_values) for channel, outcomes in real_outcomes.items()
         },
+        "rerank_stats": rerank_stats,
         "variant_consistency": {
             channel: _variant_consistency(real_outcomes[channel], hits, k=min(5, args.k))
             for channel, hits in variant_hits.items()
@@ -160,7 +178,7 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-def _bootstrap_env(workspace: Path) -> None:
+def _bootstrap_env(workspace: Path, *, live_rerank: bool = False) -> None:
     """Point every stateful dependency at the throwaway workspace.
 
     Must run before any ``app`` import: the database engine and the Chroma
@@ -169,7 +187,8 @@ def _bootstrap_env(workspace: Path) -> None:
     os.environ["DATABASE_URL"] = f"sqlite:///{workspace / 'eval.db'}"
     os.environ["KNOWFLOW_CHROMA_DIR"] = str(workspace / "chroma")
     os.environ["EMBEDDING_PROVIDER"] = "hashing"
-    os.environ["DASHSCOPE_API_KEY"] = ""
+    if not live_rerank:
+        os.environ["DASHSCOPE_API_KEY"] = ""
 
 
 def _force_flat_pdf_parsing() -> None:
@@ -235,6 +254,8 @@ def _run_channels(
     *,
     k: int,
     relevance: dict[str, set[int]],
+    rerank: bool = False,
+    rerank_stats: dict[str, dict[str, int]] | None = None,
 ) -> tuple[dict[str, dict[str, CaseOutcome]], dict[str, dict[str, list[list[int]]]]]:
     from app.core.database import SessionLocal
     from app.services.eval.corpus import case_retrieval_queries
@@ -243,9 +264,19 @@ def _run_channels(
     variants: dict[str, dict[str, list[list[int]]]] = {}
     with SessionLocal() as db:
         for channel in channels:
+            stats = {"total": 0, "applied": 0}
             channel_outcomes = _run_single_channel(
-                kb_id, cases, channel, k=k, relevance=relevance, db=db
+                kb_id,
+                cases,
+                channel,
+                k=k,
+                relevance=relevance,
+                db=db,
+                rerank=rerank,
+                rerank_counter=stats,
             )
+            if rerank_stats is not None:
+                rerank_stats[channel] = stats
             outcomes[channel] = channel_outcomes
             variant_map: dict[str, list[list[int]]] = {}
             for case in cases:
@@ -253,7 +284,7 @@ def _run_channels(
                 if len(queries) < 2:
                     continue
                 variant_map[case.id] = [
-                    _retrieve(db, kb_id, query, channel, k=k)[0] for query in queries
+                    _retrieve(db, kb_id, query, channel, k=k, rerank=rerank)[0] for query in queries
                 ]
             variants[channel] = variant_map
     return outcomes, variants
@@ -267,14 +298,27 @@ def _run_single_channel(
     k: int,
     relevance: dict[str, set[int]],
     db=None,
+    rerank: bool = False,
+    rerank_counter: dict[str, int] | None = None,
 ) -> dict[str, CaseOutcome]:
     from app.core.database import SessionLocal
 
     if db is not None:
-        return _collect_outcomes(db, kb_id, cases, channel, k, relevance)
+        return _collect_outcomes(
+            db, kb_id, cases, channel, k, relevance, rerank=rerank, rerank_counter=rerank_counter
+        )
 
     with SessionLocal() as session:
-        return _collect_outcomes(session, kb_id, cases, channel, k, relevance)
+        return _collect_outcomes(
+            session,
+            kb_id,
+            cases,
+            channel,
+            k,
+            relevance,
+            rerank=rerank,
+            rerank_counter=rerank_counter,
+        )
 
 
 def _collect_outcomes(
@@ -284,10 +328,19 @@ def _collect_outcomes(
     channel: str,
     k: int,
     relevance: dict[str, set[int]],
+    *,
+    rerank: bool = False,
+    rerank_counter: dict[str, int] | None = None,
 ) -> dict[str, CaseOutcome]:
     outcomes: dict[str, CaseOutcome] = {}
     for case in cases:
-        hits, gate = _retrieve(db, kb_id, case.question, channel, k=k)
+        hits, gate, applied = _retrieve_with_meta(
+            db, kb_id, case.question, channel, k=k, rerank=rerank
+        )
+        if rerank_counter is not None:
+            rerank_counter["total"] += 1
+            if applied:
+                rerank_counter["applied"] += 1
         outcomes[case.id] = CaseOutcome(
             case_id=case.id,
             kind=case.kind,
@@ -305,13 +358,23 @@ def _resolve_all_relevant(kb_id: int, cases: list) -> dict[str, set[int]]:
         return {case.id: _resolve_relevant(db, kb_id, case) for case in cases}
 
 
-def _retrieve(db, kb_id: int, query: str, channel: str, *, k: int) -> tuple[list[int], float]:
+def _retrieve_with_meta(
+    db, kb_id: int, query: str, channel: str, *, k: int, rerank: bool = False
+) -> tuple[list[int], float, bool]:
     from app.services.hybrid_search import search_hybrid, threshold_score
 
-    result = search_hybrid(db, kb_id=kb_id, query=query, top_k=k, channels=channel)
+    result = search_hybrid(db, kb_id=kb_id, query=query, top_k=k, channels=channel, rerank=rerank)
     semantics = result.trace.get("score_semantics", "rrf_fused")
     hits = [int(hit["chunk_id"]) for hit in result.hits]
-    return hits, threshold_score(result.hits, semantics)
+    applied = bool((result.trace.get("rerank") or {}).get("applied"))
+    return hits, threshold_score(result.hits, semantics), applied
+
+
+def _retrieve(
+    db, kb_id: int, query: str, channel: str, *, k: int, rerank: bool = False
+) -> tuple[list[int], float]:
+    hits, gate, _applied = _retrieve_with_meta(db, kb_id, query, channel, k=k, rerank=rerank)
+    return hits, gate
 
 
 def _resolve_relevant(db, kb_id: int, case) -> set[int]:
@@ -465,6 +528,7 @@ def _config_payload(args: argparse.Namespace, k_values: list[int]) -> dict[str, 
         "k_values": k_values,
         "placebo": not args.no_placebo and not args.smoke,
         "flat_pdf": bool(getattr(args, "flat_pdf", False)),
+        "live_rerank": bool(getattr(args, "live_rerank", False)),
         "chunk_size": DEFAULT_CHUNK_SIZE,
         "chunk_overlap": DEFAULT_CHUNK_OVERLAP,
         "embedding": embedding_status(),
@@ -485,6 +549,11 @@ def _render_markdown(report: dict[str, Any]) -> str:
         f"- PDF 解析：{'平铺（模拟升级前）' if config['flat_pdf'] else '结构感知（书签/字号）'}",
         f"- 向量通道：{embedding['embedding_provider']}（模式 {embedding['embedding_mode']}，"
         f"降级 {embedding['embedding_degraded']}）",
+        (
+            "- 精排模式：在线 Rerank"
+            if config.get("live_rerank", False)
+            else "- 精排模式：离线（无 Rerank，含绝对分校准）"
+        ),
         f"- 通道：{', '.join(config['channels'])}；k 取值：{config['k_values']}",
         f"- 相关块解析：{report['relevance']['resolved_cases']}/"
         f"{report['relevance']['answerable_cases']} 条可回答问题命中标注",
@@ -557,6 +626,14 @@ def _render_markdown(report: dict[str, Any]) -> str:
         cells = " | ".join(f"{refusal[f'{t:.1f}']:.3f}" for t in thresholds)
         lines.append(f"| {channel} | {cells} |")
     lines.append("")
+    if config.get("live_rerank") and report.get("rerank_stats"):
+        lines.append("## Rerank 应用情况")
+        lines.append("")
+        lines.append("| 通道 | 实际应用 Rerank | 总查询数 |")
+        lines.append("|---|---|---|")
+        for channel, stats in report["rerank_stats"].items():
+            lines.append(f"| {channel} | {stats['applied']} | {stats['total']} |")
+        lines.append("")
     return "\n".join(lines)
 
 

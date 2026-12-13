@@ -29,6 +29,14 @@ def test_parse_args_rejects_non_positive_k() -> None:
         script.parse_args(["--k", "0"])
 
 
+def test_parse_args_live_rerank_defaults_false_and_accepts_flag() -> None:
+    default_args = script.parse_args([])
+    live_args = script.parse_args(["--live-rerank"])
+
+    assert default_args.live_rerank is False
+    assert live_args.live_rerank is True
+
+
 def test_smoke_subset_picks_one_case_per_kind() -> None:
     from app.services.eval.corpus import load_corpus
 

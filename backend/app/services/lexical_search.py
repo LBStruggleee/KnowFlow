@@ -14,10 +14,32 @@ logger = logging.getLogger(__name__)
 
 ASCII_WORD_RE = re.compile(r"[A-Za-z0-9_]+")
 TOKEN_SCAN_RE = re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]+")
+QUERY_STOP_PHRASES_RE = re.compile(
+    r"(?:是什么|为什么|怎么样|怎么|怎样|哪些|什么|是否|请问|一下|多少|哪里|哪个|如何|吗|呢|吧|啊)"
+)
+QUERY_STOP_CHARS_RE = re.compile(r"[的了是在有和与及或]")
 
 
 def _is_cjk(char: str) -> bool:
     return "\u4e00" <= char <= "\u9fff"
+
+
+def _content_query_tokens(query: str) -> set[str]:
+    cleaned = QUERY_STOP_PHRASES_RE.sub(" ", query or "")
+    cleaned = QUERY_STOP_CHARS_RE.sub(" ", cleaned)
+    tokens = set(to_search_text(cleaned).split())
+    if tokens:
+        return tokens
+    return set(to_search_text(query).split())
+
+
+def _lexical_coverage(query_tokens: set[str], doc_search_text: str) -> float:
+    if not query_tokens:
+        return 0.0
+    doc_tokens = set((doc_search_text or "").split())
+    if not doc_tokens:
+        return 0.0
+    return len(query_tokens & doc_tokens) / len(query_tokens)
 
 
 def to_search_text(text: str) -> str:
@@ -156,7 +178,7 @@ def backfill_search_text(db: Session, batch_size: int = BACKFILL_BATCH_SIZE) -> 
 FTS_SEARCH_SQL = """
 SELECT c.id AS chunk_id, c.kb_id AS kb_id, c.document_id AS document_id,
        c.chunk_index AS chunk_index, c.content AS content, c.section_id AS section_id,
-       bm25(chunk_fts) AS rank_value
+       c.search_text AS search_text, bm25(chunk_fts) AS rank_value
 FROM chunk_fts JOIN document_chunk AS c ON c.id = chunk_fts.rowid
 WHERE chunk_fts MATCH :terms AND c.kb_id = :kb_id
 ORDER BY rank_value LIMIT :limit
@@ -199,6 +221,7 @@ def search_lexical(
                 DocumentSection.id.in_(section_ids)
             ),
         )
+    query_tokens = _content_query_tokens(query)
     hits = [
         {
             "chunk_id": int(row["chunk_id"]),
@@ -210,6 +233,10 @@ def search_lexical(
                 1.0
                 if highest == lowest
                 else (highest - float(row["rank_value"])) / (highest - lowest)
+            ),
+            "lexical_coverage": _lexical_coverage(
+                query_tokens,
+                str(row["search_text"] or "") or to_search_text(str(row["content"])),
             ),
             "section_path": paths.get(row["section_id"], "") if row["section_id"] else "",
         }
@@ -235,6 +262,7 @@ def _search_like(
         .order_by(DocumentChunk.document_id, DocumentChunk.chunk_index)
         .limit(limit)
     ).all()
+    query_tokens = _content_query_tokens(query)
     hits = [
         {
             "chunk_id": chunk.id,
@@ -243,6 +271,10 @@ def _search_like(
             "chunk_index": chunk.chunk_index,
             "content": chunk.content,
             "score": 1.0 / (rank + 1),
+            "lexical_coverage": _lexical_coverage(
+                query_tokens,
+                chunk.search_text or _build_search_text(chunk.content, section_path or ""),
+            ),
             "section_path": section_path or "",
         }
         for rank, (chunk, section_path) in enumerate(rows)

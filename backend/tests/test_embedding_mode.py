@@ -1,8 +1,11 @@
+from types import SimpleNamespace
+
 from app.services.embedding_service import (
     EMBEDDING_DEGRADED_NOTICE,
     HASHING_INDEX_NAME,
     HashingEmbeddingService,
     ResilientEmbeddingService,
+    build_embedding_service,
     embedding_status,
 )
 from fastapi.testclient import TestClient
@@ -76,3 +79,42 @@ def test_provider_status_exposes_embedding_mode(client: TestClient) -> None:
     assert payload["embedding_degraded"] is (payload["embedding_mode"] == "hashing")
     if payload["embedding_degraded"]:
         assert payload["embedding_notice"]
+
+
+def test_build_embedding_service_supports_openai_compatible_and_loopback() -> None:
+    remote = build_embedding_service(
+        SimpleNamespace(
+            embedding_provider="openai_compatible",
+            embedding_model="BAAI/bge-m3",
+            embedding_base_url="https://api.siliconflow.cn/v1",
+            embedding_api_key="sk-sf-key",
+            embedding_batch_size=10,
+            llm_timeout_seconds=30,
+        )
+    )
+    local_ollama = build_embedding_service(
+        SimpleNamespace(
+            embedding_provider="openai_compatible",
+            embedding_model="bge-m3",
+            embedding_base_url="http://127.0.0.1:11434/v1",
+            embedding_api_key="",
+            embedding_batch_size=10,
+            llm_timeout_seconds=30,
+        )
+    )
+    missing_remote_key = build_embedding_service(
+        SimpleNamespace(
+            embedding_provider="openai_compatible",
+            embedding_model="BAAI/bge-m3",
+            embedding_base_url="https://api.siliconflow.cn/v1",
+            embedding_api_key="",
+            embedding_batch_size=10,
+            llm_timeout_seconds=30,
+        )
+    )
+
+    assert remote.mode == "semantic"
+    assert remote.index_name == "openai_compatible_baai_bge_m3"
+    assert local_ollama.mode == "semantic"
+    assert local_ollama.index_name == "openai_compatible_bge_m3"
+    assert missing_remote_key.mode == "hashing"

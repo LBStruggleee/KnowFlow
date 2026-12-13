@@ -133,6 +133,27 @@
 .evidence-summary strong { text-align: right; }
 .evidence-summary em { grid-column: 1 / -1; color: var(--muted); font-size: 9px; font-style: normal; }
 
+.evidence-notices {
+  display: grid;
+  gap: 6px;
+  margin: -6px 0 12px;
+}
+
+.evidence-notice {
+  margin: 0;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: rgba(221, 233, 244, 0.52);
+  color: var(--blue);
+  font-size: 8px;
+  line-height: 1.45;
+}
+
+.evidence-notice.warning {
+  background: rgba(247, 231, 200, 0.58);
+  color: #8a5612;
+}
+
 .status-dot {
   width: 7px;
   height: 7px;

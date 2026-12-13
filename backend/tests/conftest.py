@@ -12,6 +12,18 @@ sys.path.insert(0, str(BACKEND_DIR))
 
 from app.core.database import Base, get_db  # noqa: E402
 from app.main import app  # noqa: E402
+from app.services import rerank_service as rerank_module  # noqa: E402
+from app.services.rerank_service import ResilientRerankService  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _disable_live_rerank(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the test suite offline even when a real API key is configured."""
+    monkeypatch.setattr(
+        rerank_module,
+        "rerank_service",
+        ResilientRerankService(provider="none", model="none", api_key=""),
+    )
 
 
 @pytest.fixture

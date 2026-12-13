@@ -12,19 +12,20 @@ KnowFlow 是一个本地单用户的智能知识库问答应用，覆盖文档�
 
 当前版本 `0.3.0`，已完成一轮 61 项问题的专业评估与全面优化（4 个修复批次 + 独立复核，详见 [评估报告](docs/项目评估报告-2026-10-12.md) 与 [优化执行报告](docs/优化执行报告-2026-10-12.md)），并经 [优化后复评](docs/项目评估报告-优化后-2026-10-12.md) 逐条核实落地：
 
-- 三通道混合检索：SQLite FTS5 词面通道（中文双字分词 + LIKE 降级）与语义向量通道经 RRF（k=60）融合；检索通道（`vector`/`lexical`/`hybrid`）可在设置中切换，全过程有 trace；拒答阈值统一走 `threshold_score`（lexical-only 结果折减 0.5），消除跨通道阈值漂移。
-- 使用 DashScope `text-embedding-v3` 进行语义 embedding；没有有效 API Key 时保留 deterministic hashing fallback，方便离线开发和测试；fallback 切换带 60 秒冷却与恢复探测，切换/恢复均记录告警日志，不再永久静默降级。
+- 三通道混合检索：SQLite FTS5 词面通道（中文双字分词 + LIKE 降级）与语义向量通道经 RRF（k=60）融合；支持接入 DashScope `gte-rerank-v2` 及标准 `/rerank` 接口（硅基流动、Jina、Xinference、vLLM 等，60 秒冷却自动降级）；无 Rerank 时启用基于内容词覆盖率的 `calibrated_score` 校准，使 `hybrid` 在 0.3 阈值下的拒答准确率从 `0.867` 提升至 `1.000`（详见 [检索质量升级评测](docs/检索质量升级评测-2026-12.md)）。
+- 三层联动拒答与动态阈值提示：第一层检索前置门禁 + 第二层单次 LLM 显式 `[INSUFFICIENT_EVIDENCE]` 反强干扰拒答协议（同步回填 `insufficient_evidence=True`）+ 第三层灰区低置信度标记（`low_confidence`）与前端轻提示；设置页根据检索通道与 Rerank 状态动态提示推荐阈值区间。
+- 多平台兼容 Embedding 与回环隐私边界：除 DashScope `text-embedding-v3` 外，新增 `openai_compatible`（支持独立 `EMBEDDING_BASE_URL` / `EMBEDDING_API_KEY`，兼容硅基流动与本机 Ollama `/v1`）与本地 hashing fallback；`privacy_mode="local"` 仅放行本机回环地址，一律拦截外网服务。
 - 提示词注入防护：参考资料块带结构化定界符，`<source>`/`<user_question>` 标签形、`[资料 N]` 引用标记与「用户问题：」头均做转义，恶意文档无法伪造引用结构。
 - 摄入侧注入筛查（规则版）：入库时扫描每个 chunk，命中「忽略以上指令」「输出系统提示词」、伪造 `</source>`/`[资料 N]`、零宽字符、HTML 注释夹带、数据外泄诱导等模式即打标并记录命中规则名；检索时按设置降权（默认 ×0.5）或排除，`retrieval_trace.injection` 报告受影响条数，chunk 预览显示「疑似注入」徽标。规则与实测精度见 `docs/摄入侧注入筛查-2026-11.md`。
 - 文档解析输出层级化 Section 模型（`document_section` 表），每个 chunk 归属一个 section 并携带 `section_path`，引用可回查到章节路径；docx 表格按原文位置插入。
-- 多轮会话会把最近历史送入 LLM，并使用历史中的最近用户问题辅助指代消解；会话与用户消息先落库再调用 LLM，上游失败返回 502 且对话轮次保留。
+- 多轮会话会把最近历史送入 LLM，并通过条件式多轮 Query 改写处理指代与短追问（独立新话题直接原句检索，避免历史污染 FTS5）；同章节邻块扩展会对 `< 450` 字符的命中片段自动补齐前后邻块（上限 1200 字符、本体永不截断、重叠去重，并跳过疑似注入邻块）；会话与用户消息先落库再调用 LLM，上游失败返回 502 且对话轮次保留。
 - 每条回答返回引用片段、相似度分数、检索 trace 和 token 使用量；支持五种学习任务模式（question/explain/compare/summarize/exercise）与隐私模式（local/hybrid/cloud）。
 - 上传采用分块落盘和大小限制，并立即返回 `202 processing`；解析、分块、embedding、Chroma 写入在进程内后台任务中完成，前端自动轮询最终状态，失败文档可以一键重试。
 - SQLite 开启 WAL 与 `busy_timeout`；启动时自动恢复遗留 `processing` 文档，并对 Chroma 做孤儿向量对账回收（pytest 环境自动跳过以保护真实存储）。
 - 7 个列表端点统一 `limit/offset` 分页（默认 100、上限 500）；`/api/admin/export` 改为流式 JSON 导出，内存峰值受批次约束。
 - SQLite 是事实数据源，Chroma 是可重建索引；知识库级索引重建带防重入守卫与失败补偿；数据导出与确认清理齐备。
 - 数据库结构变更由 `schema_migrations` 版本化迁移管理（幂等，覆盖全新库与旧库升级）。
-- 后端 280 项 pytest（构建过 `frontend/dist` 时为 280 passed；未构建时 279 passed + 1 skipped）、前端 47 项 Vitest、Ruff、mypy、覆盖率上报、Vite build 和依赖审计已接入 GitHub Actions（main 分支 CI 全绿）。
+- 后端 308 项 pytest（构建过 `frontend/dist` 时为 308 passed；未构建时 307 passed + 1 skipped）、前端 50 项 Vitest、Ruff、mypy、覆盖率上报、Vite build 和依赖审计已接入 GitHub Actions（main 分支 CI 全绿）。
 
 远端仓库：[LBStruggleee/KnowFlow](https://github.com/LBStruggleee/KnowFlow)
 稳定版本以仓库 `main` 分支和对应 GitHub Actions 结果为准。
@@ -106,7 +107,7 @@ flowchart LR
 | 后端 | FastAPI、SQLAlchemy、Pydantic |
 | 元数据 | SQLite（含 FTS5 词面索引） |
 | 向量索引 | Chroma PersistentClient |
-| LLM / Embedding | DashScope OpenAI-compatible API、Qwen、`text-embedding-v3` |
+| LLM / Embedding / Rerank | DashScope、OpenAI-compatible（硅基流动/Ollama/vLLM）、通用 `/rerank` |
 | 文档解析 | pypdf、python-docx、python-pptx、TXT/Markdown reader |
 | 测试 | pytest、Vitest |
 | 工程检查 | Ruff、pip-audit、npm audit、GitHub Actions |
@@ -165,8 +166,17 @@ DASHSCOPE_API_KEY=your_dashscope_api_key
 EMBEDDING_PROVIDER=dashscope
 EMBEDDING_MODEL=text-embedding-v3
 EMBEDDING_BATCH_SIZE=10
+# 可选：切换兼容平台（如硅基流动、本机 Ollama /v1）
+# EMBEDDING_BASE_URL=https://api.siliconflow.cn/v1
+# EMBEDDING_API_KEY=
+RERANK_PROVIDER=dashscope
+RERANK_MODEL=gte-rerank-v2
+RERANK_BASE_URL=https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank
+# RERANK_API_KEY=
+RERANK_TIMEOUT_SECONDS=15
 QWEN_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
 QWEN_MODEL=qwen-plus
+# QUERY_REWRITE_MODEL=qwen-turbo
 LLM_TIMEOUT_SECONDS=60
 HISTORY_MAX_MESSAGES=20
 HISTORY_MAX_CHARS=16000
@@ -244,7 +254,7 @@ npm run build
 npm audit --audit-level=high
 ```
 
-GitHub Actions 会在 push 和 pull request 时执行同类检查。当前验证基线为后端 280 项 pytest（构建过前端产物时为 280 passed，未构建时 279 passed + 1 skipped）、前端 47 项 Vitest 测试。
+GitHub Actions 会在 push 和 pull request 时执行同类检查。当前验证基线为后端 308 项 pytest（构建过前端产物时为 308 passed，未构建时 307 passed + 1 skipped）、前端 50 项 Vitest 测试。
 
 ## 主要 API
 
@@ -338,6 +348,8 @@ POST /api/kbs/{kb_id}/rebuild-index
 
 - [系统 UML 图](docs/系统UML图.md)：整体用例、领域模型与交互流程。
 - [技术方案](docs/技术方案.md)：架构设计与关键技术说明。
+- [检索评测基线](docs/检索评测基线-2026-11.md)：离线检索基线与结构化对照指标。
+- [检索质量升级评测](docs/检索质量升级评测-2026-12.md)：多平台兼容、三层拒答、邻块扩展、Query 改写与 RGB 盲测报告。
 - [CHANGELOG](CHANGELOG.md)：版本演进概述。
 - [专业评估报告](docs/项目评估报告-2026-10-12.md)：优化前 61 项问题的三分类评估基线。
 - [优化执行报告](docs/优化执行报告-2026-10-12.md)：7 个修复批次的执行记录与门禁。

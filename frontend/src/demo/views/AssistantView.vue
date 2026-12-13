@@ -23,7 +23,7 @@ import {
 } from '../../api/client'
 import { getEvidencePanelState } from '../evidencePanelState'
 import { formatTokenUsage, getApiErrorMessage, TASK_MODES } from '../productState'
-import { formatChannelLabel, formatSourceSubtitle } from '../sourceFormat'
+import { formatChannelLabel, formatSourceSubtitle, getEvidenceNotices } from '../sourceFormat'
 
 const props = defineProps({
   course: { type: Object, required: true },
@@ -53,6 +53,7 @@ const bestScore = computed(() => {
   return Number.isFinite(value) ? Math.round(value * 100) + '%' : '-'
 })
 const channelLabel = computed(() => formatChannelLabel(retrievalTrace.value))
+const evidenceNotices = computed(() => getEvidenceNotices(retrievalTrace.value))
 const lastAssistantMessage = computed(() =>
   [...messages.value].reverse().find((message) => message.role === 'assistant'),
 )
@@ -382,6 +383,18 @@ watch(
           <span><i class="status-dot" />{{ sources.length ? '依据可查' : '等待提问' }}</span>
           <strong>{{ sources.length }} 个来源</strong>
           <em>最高匹配 {{ bestScore }}</em><em v-if="channelLabel">{{ channelLabel }}</em>
+        </div>
+        <div
+          v-if="evidenceNotices.length"
+          class="evidence-notices"
+        >
+          <p
+            v-for="notice in evidenceNotices"
+            :key="notice.text"
+            :class="['evidence-notice', notice.type]"
+          >
+            {{ notice.text }}
+          </p>
         </div>
         <div
           v-if="sources.length"

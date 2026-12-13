@@ -270,6 +270,48 @@
   --el-slider-button-wrapper-size: 28px;
 }
 
+.toggle-setting {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 62px;
+  border-top: 1px solid var(--line);
+}
+
+.toggle-setting label strong,
+.toggle-setting label span {
+  display: block;
+}
+
+.toggle-setting label strong {
+  font-size: 10px;
+}
+
+.toggle-setting label span {
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 8px;
+}
+
+.switch-pill {
+  min-width: 72px;
+  padding: 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.56);
+  color: var(--muted);
+  font-size: 9px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.switch-pill.active {
+  border-color: rgba(23, 107, 80, 0.34);
+  background: var(--green-soft);
+  color: var(--green);
+}
+
 .glass-swatch {
   display: block;
   width: 100%;
